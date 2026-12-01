@@ -38,8 +38,9 @@ pub struct UdpDatagram {
     pub data: Vec<u8>,
 }
 
-/// Maximum number of retransmission attempts before a connection is killed.
-const MAX_RETRIES: u32 = 5;
+/// Default number of retransmissions of one segment before its connection is
+/// killed. Overridden via [`Adapter::set_max_retransmissions`].
+const DEFAULT_MAX_RETRANSMISSIONS: u32 = 5;
 
 /// Initial retransmission timeout in milliseconds. Doubles on each retry.
 const INITIAL_RTO_MS: u64 = 200;
@@ -64,7 +65,7 @@ struct UnackedSegment {
 
 impl UnackedSegment {
     fn rto(&self) -> std::time::Duration {
-        // 200ms, 400ms, 800ms, 1600ms, 3200ms, 6400ms (capped)
+        // 200ms, 400ms, 800ms, 1600ms, 3200ms, 6400ms, then 12800ms (capped)
         std::time::Duration::from_millis(INITIAL_RTO_MS << self.retries.min(6))
     }
 
@@ -172,6 +173,8 @@ pub struct Adapter {
     /// Maximum Segment Size for TCP data (payload only, no headers).
     mss: usize,
     send_window: usize,
+    /// Retransmissions of one segment before its connection is killed.
+    max_retransmissions: u32,
     udp_sockets: HashMap<u16, VecDeque<UdpDatagram>>,
     /// IP packets waiting to be written to `peer`, oldest first. Writes go
     /// through here because the adapter's futures are raced in `select!`s and
@@ -195,6 +198,7 @@ impl Adapter {
             pcap: None,
             mss: DEFAULT_MSS,
             send_window: DEFAULT_SEND_WINDOW,
+            max_retransmissions: DEFAULT_MAX_RETRANSMISSIONS,
             udp_sockets: HashMap::new(),
             outbox: VecDeque::new(),
             outbox_offset: 0,
@@ -212,6 +216,24 @@ impl Adapter {
 
     pub fn set_send_window(&mut self, window: usize) -> &mut Self {
         self.send_window = window;
+        self
+    }
+
+    /// Set how many times one unacknowledged segment is retransmitted before
+    /// its connection is closed with [`ErrorKind::TimedOut`]. Defaults to 5.
+    ///
+    /// The retransmission timeout starts at 200 ms and doubles, up to 12.8 s
+    /// from the sixth retransmission on. The default therefore gives up after
+    /// 12.6 s without an ACK, and each retransmission beyond the fifth adds
+    /// 12.8 s: 13 gives up after about 115 s, just above RFC 1122's 100 s
+    /// minimum for R2.
+    ///
+    /// Raise it when the transport underneath can go silent for a while and
+    /// then recover, such as a tunnel over a mobile network that drops out for
+    /// a few seconds. Once the path is back, the next retransmission goes out
+    /// within one timeout (at most 12.8 s).
+    pub fn set_max_retransmissions(&mut self, retransmissions: u32) -> &mut Self {
+        self.max_retransmissions = retransmissions;
         self
     }
 
@@ -526,7 +548,7 @@ impl Adapter {
 
     /// Check every connection for timed-out unacked segments. Retransmit the
     /// oldest in-flight segment with exponential back-off; kill the connection
-    /// after MAX_RETRIES. Head-only retransmit suffices because TCP's
+    /// after `max_retransmissions`. Head-only retransmit suffices because TCP's
     /// cumulative ACK semantics cause the peer to ACK everything they have
     /// once the missing piece arrives.
     async fn check_retransmissions(&mut self) -> Result<(), std::io::Error> {
@@ -543,7 +565,7 @@ impl Adapter {
             let action = match self.states.get(&hp) {
                 Some(state) => match state.unacked.front() {
                     Some(seg) if seg.is_timed_out() => {
-                        if seg.retries >= MAX_RETRIES {
+                        if seg.retries >= self.max_retransmissions {
                             Action::Kill
                         } else {
                             Action::Retransmit {
@@ -559,7 +581,10 @@ impl Adapter {
 
             match action {
                 Action::Kill => {
-                    warn!("hp={hp} timed out after {MAX_RETRIES} retransmissions; closing");
+                    warn!(
+                        "hp={hp} timed out after {} retransmissions; closing",
+                        self.max_retransmissions
+                    );
                     if let Some(state) = self.states.get_mut(&hp) {
                         state.status = ConnectionStatus::Error(ErrorKind::TimedOut);
                         // Nothing will be sent on this connection again. Leaving the
@@ -1270,7 +1295,7 @@ mod tests {
     }
 
     /// Advancing through all retry intervals marks the connection as
-    /// `Error(TimedOut)` once MAX_RETRIES is exhausted.
+    /// `Error(TimedOut)` once the default retransmission limit is exhausted.
     #[tokio::test]
     async fn connection_killed_after_max_retries() {
         tokio::time::pause();
@@ -1289,14 +1314,14 @@ mod tests {
         adapter.write_buffer_flush().await.unwrap();
         read_pkt(&mut test_rx).await; // initial send
 
-        // Drive through MAX_RETRIES retransmits (each with its doubled RTO),
+        // Drive through DEFAULT_MAX_RETRANSMISSIONS retransmits (each with its doubled RTO),
         // then one more check which should kill the connection.
-        for i in 0..=MAX_RETRIES {
+        for i in 0..=DEFAULT_MAX_RETRANSMISSIONS {
             let rto = Duration::from_millis(INITIAL_RTO_MS << i.min(6));
             tokio::time::advance(rto + Duration::from_millis(1)).await;
             adapter.write_buffer_flush().await.unwrap();
 
-            if i < MAX_RETRIES {
+            if i < DEFAULT_MAX_RETRANSMISSIONS {
                 // Drain the retransmit so the duplex buffer doesn't fill up.
                 read_pkt(&mut test_rx).await;
             }
@@ -1307,6 +1332,113 @@ mod tests {
             adapter.get_status(hp).unwrap(),
             ConnectionStatus::Error(ErrorKind::TimedOut),
             "connection should be Error(TimedOut) after exhausting retries"
+        );
+    }
+
+    /// Drive one retransmission round: advance past the segment's current RTO,
+    /// flush, and drain the retransmitted packet. Returns the time advanced.
+    async fn silent_round(
+        adapter: &mut Adapter,
+        test_rx: &mut (impl AsyncRead + Unpin),
+        retries_so_far: u32,
+    ) -> Duration {
+        let rto = Duration::from_millis(INITIAL_RTO_MS << retries_so_far.min(6));
+        tokio::time::advance(rto + Duration::from_millis(1)).await;
+        adapter.write_buffer_flush().await.unwrap();
+        read_pkt(test_rx).await;
+        rto
+    }
+
+    /// A raised limit keeps the connection open through a minute of silence,
+    /// and an ACK arriving afterwards recovers it: the segment is cleared and
+    /// nothing more is retransmitted.
+    #[tokio::test]
+    async fn raised_limit_survives_silence_and_recovers_on_ack() {
+        tokio::time::pause();
+        let (adapter_end, test_end) = tokio::io::duplex(1 << 16);
+        let (mut test_rx, mut test_tx) = tokio::io::split(test_end);
+        let mut adapter = Adapter::new(
+            Box::new(TestTransport(adapter_end)),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        );
+        adapter.set_max_retransmissions(13);
+        let hp = handshake(&mut adapter, &mut test_rx, &mut test_tx).await;
+
+        adapter.queue_send(b"data", hp).unwrap();
+        adapter.write_buffer_flush().await.unwrap();
+        let psh = read_pkt(&mut test_rx).await;
+
+        // Stay silent for at least 60 s, well past the default 12.6 s limit.
+        let mut silent = Duration::ZERO;
+        let mut retries = 0;
+        while silent < Duration::from_secs(60) {
+            silent += silent_round(&mut adapter, &mut test_rx, retries).await;
+            retries += 1;
+            assert_eq!(
+                adapter.get_status(hp).unwrap(),
+                ConnectionStatus::Connected,
+                "still open after {retries} retransmissions ({silent:?} of silence)"
+            );
+        }
+        assert!(retries > DEFAULT_MAX_RETRANSMISSIONS);
+
+        // The path comes back: the peer ACKs the segment.
+        let ack_num = psh.sequence_number.wrapping_add(psh.payload.len() as u32);
+        adapter
+            .process_tcp_packet_from_payload(&tcp_seg(
+                hp,
+                PEER_ISN + 1,
+                ack_num,
+                TcpFlags {
+                    ack: true,
+                    ..Default::default()
+                },
+                &[],
+            ))
+            .await
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(30)).await;
+        adapter.write_buffer_flush().await.unwrap();
+        assert_eq!(adapter.get_status(hp).unwrap(), ConnectionStatus::Connected);
+        let nothing = tokio::time::timeout(Duration::from_millis(10), read_pkt(&mut test_rx)).await;
+        assert!(
+            nothing.is_err(),
+            "an acknowledged segment must not be retransmitted"
+        );
+    }
+
+    /// A raised limit is still a limit: once it is exhausted the connection
+    /// closes with `TimedOut`, exactly as with the default.
+    #[tokio::test]
+    async fn raised_limit_still_times_out() {
+        tokio::time::pause();
+        let (adapter_end, test_end) = tokio::io::duplex(1 << 16);
+        let (mut test_rx, mut test_tx) = tokio::io::split(test_end);
+        let mut adapter = Adapter::new(
+            Box::new(TestTransport(adapter_end)),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        );
+        let limit = 8;
+        adapter.set_max_retransmissions(limit);
+        let hp = handshake(&mut adapter, &mut test_rx, &mut test_tx).await;
+
+        adapter.queue_send(b"data", hp).unwrap();
+        adapter.write_buffer_flush().await.unwrap();
+        read_pkt(&mut test_rx).await;
+
+        for retries in 0..limit {
+            silent_round(&mut adapter, &mut test_rx, retries).await;
+            assert_eq!(adapter.get_status(hp).unwrap(), ConnectionStatus::Connected);
+        }
+        // One more timeout with the limit spent kills the connection.
+        let rto = Duration::from_millis(INITIAL_RTO_MS << limit.min(6));
+        tokio::time::advance(rto + Duration::from_millis(1)).await;
+        adapter.write_buffer_flush().await.unwrap();
+        assert_eq!(
+            adapter.get_status(hp).unwrap(),
+            ConnectionStatus::Error(ErrorKind::TimedOut)
         );
     }
 

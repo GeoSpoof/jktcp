@@ -82,8 +82,9 @@
 //!   the first is acknowledged.
 //! - If no ACK arrives within the RTO (200 ms initially, doubling on each retry),
 //!   the segment is retransmitted.
-//! - After 5 failed attempts the connection is closed with
-//!   `ErrorKind::TimedOut`.
+//! - After 5 failed attempts (12.6 s without an ACK) the connection is closed
+//!   with `ErrorKind::TimedOut`. [`adapter::Adapter::set_max_retransmissions`]
+//!   raises the limit for transports that can go silent and recover.
 //! - Out-of-order segments (sequence number ahead of expected) are dropped
 //!   silently; duplicate segments (already acknowledged) are re-ACKed.
 //!
